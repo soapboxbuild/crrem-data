@@ -1,0 +1,265 @@
+#!/usr/bin/env tsx
+/**
+ * Downloads CRREM v2.05 XLSX files and converts them to per-country JSON.
+ * Run: CRREM_PATHWAYS_URL=... CRREM_EMISSIONS_URL=... CRREM_POSTAL_URL=... npm run convert
+ *
+ * All three XLSX files use a wide/matrix layout: header row contains year columns,
+ * data rows contain country/type info + per-year values.
+ */
+import { writeFile, mkdir } from "node:fs/promises";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import * as XLSX from "xlsx";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const DATA = join(ROOT, "data");
+
+const BASE = "https://crrem.org/wp-content/uploads/crrem-library";
+
+const URLS = {
+  pathways: process.env.CRREM_PATHWAYS_URL ?? `${BASE}/pathways-v2.05.xlsx`,
+  emissions: process.env.CRREM_EMISSIONS_URL ?? `${BASE}/emission-factors-v2.05.xlsx`,
+  postal: process.env.CRREM_POSTAL_URL ?? `${BASE}/postal-code-lookup-v2.05.xlsx`,
+};
+
+async function downloadXlsx(url: string): Promise<XLSX.WorkBook> {
+  console.log(`  Downloading ${url.slice(0, 80)}...`);
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${url}`);
+  return XLSX.read(await res.arrayBuffer(), { type: "buffer" });
+}
+
+/**
+ * Parse a wide-format sheet where:
+ *   - There is a header row containing year numbers (integers) as column headers
+ *   - Rows before the header are metadata/instructions
+ * Returns: array of objects with all header keys + year keys as numbers.
+ */
+function parseWideSheet(wb: XLSX.WorkBook, sheetName: string): { headers: string[]; years: number[]; rows: unknown[][] } {
+  const ws = wb.Sheets[sheetName];
+  if (!ws) throw new Error(`Sheet "${sheetName}" not found. Available: ${wb.SheetNames.join(", ")}`);
+  const raw = XLSX.utils.sheet_to_json(ws, { header: 1, defval: null }) as unknown[][];
+
+  // Find the header row: the row that contains year numbers (e.g. 2020..2050)
+  let headerRowIdx = -1;
+  for (let i = 0; i < raw.length; i++) {
+    const row = raw[i] as unknown[];
+    const yearCount = row.filter((v) => typeof v === "number" && v >= 2020 && v <= 2060).length;
+    if (yearCount > 5) {
+      headerRowIdx = i;
+      break;
+    }
+  }
+  if (headerRowIdx === -1) throw new Error(`Could not find header row in sheet "${sheetName}"`);
+
+  const headerRow = raw[headerRowIdx] as unknown[];
+  const headers: string[] = [];
+  const yearCols: number[] = []; // column indices of year columns
+  const years: number[] = [];
+
+  for (let c = 0; c < headerRow.length; c++) {
+    const v = headerRow[c];
+    if (typeof v === "number" && v >= 2020 && v <= 2060) {
+      yearCols.push(c);
+      years.push(v);
+    } else if (typeof v === "string" && v.trim()) {
+      headers.push(v.trim());
+    } else {
+      headers.push(`col_${c}`);
+    }
+  }
+
+  const dataRows = raw.slice(headerRowIdx + 1).filter((row) => {
+    const r = row as unknown[];
+    return r.some((v) => v !== null && v !== undefined && v !== "");
+  });
+
+  // Reconstruct rows as arrays where we know which columns are text vs year
+  const textColCount = headers.length; // text columns come before year columns
+  return {
+    headers,
+    years,
+    rows: dataRows.map((row) => {
+      const r = row as unknown[];
+      // text values first, then year values
+      const textVals = r.slice(0, textColCount);
+      const yearVals = yearCols.map((c) => r[c]);
+      return [...textVals, ...yearVals];
+    }),
+  };
+}
+
+async function convertPathways() {
+  const carbon: Record<string, Record<string, Record<number, number>>> = {};
+  const energy: Record<string, Record<string, Record<number, number>>> = {};
+
+  const wb = await downloadXlsx(URLS.pathways);
+  console.log("  Sheets:", wb.SheetNames.join(", "));
+
+  // Parse CO2 and EUI pathways (sqm versions)
+  const co2Sheet = parseWideSheet(wb, "CO2 Pathways (sqm)");
+  console.log("  CO2 headers:", co2Sheet.headers.join(", "));
+
+  for (const row of co2Sheet.rows) {
+    // Headers: Region, Country, Region Code, Property Type, Abbreviation, Code, Unit, ...years
+    const iso2 = String(row[2] ?? "").toUpperCase().trim(); // "Region Code" = ISO2
+    const propType = String(row[3] ?? "").toLowerCase().replace(/\s+/g, "_").trim();
+    if (!iso2 || !propType || iso2.length !== 2) continue;
+
+    for (let y = 0; y < co2Sheet.years.length; y++) {
+      const year = co2Sheet.years[y];
+      const val = Number(row[co2Sheet.headers.length + y]);
+      if (!isNaN(val) && val !== null) {
+        (((carbon[iso2] ??= {})[propType] ??= {})[year]) = val;
+      }
+    }
+  }
+
+  const euiSheet = parseWideSheet(wb, "EUI Pathways kWh (sqm)");
+  console.log("  EUI headers:", euiSheet.headers.join(", "));
+
+  for (const row of euiSheet.rows) {
+    const iso2 = String(row[2] ?? "").toUpperCase().trim();
+    const propType = String(row[3] ?? "").toLowerCase().replace(/\s+/g, "_").trim();
+    if (!iso2 || !propType || iso2.length !== 2) continue;
+
+    for (let y = 0; y < euiSheet.years.length; y++) {
+      const year = euiSheet.years[y];
+      const val = Number(row[euiSheet.headers.length + y]);
+      if (!isNaN(val) && val !== null) {
+        (((energy[iso2] ??= {})[propType] ??= {})[year]) = val;
+      }
+    }
+  }
+
+  // Merge carbon + energy into combined per-country files
+  const allCountries = new Set([...Object.keys(carbon), ...Object.keys(energy)]);
+  await mkdir(join(DATA, "pathways"), { recursive: true });
+
+  for (const iso2 of allCountries) {
+    const countryData: Record<string, Record<number, { carbon_kgco2_m2yr: number; energy_kwh_m2yr: number }>> = {};
+    const types = new Set([...Object.keys(carbon[iso2] ?? {}), ...Object.keys(energy[iso2] ?? {})]);
+    for (const type of types) {
+      const carbonYears = carbon[iso2]?.[type] ?? {};
+      const energyYears = energy[iso2]?.[type] ?? {};
+      const allYears = new Set([...Object.keys(carbonYears), ...Object.keys(energyYears)].map(Number));
+      countryData[type] = {};
+      for (const year of allYears) {
+        countryData[type][year] = {
+          carbon_kgco2_m2yr: carbonYears[year] ?? 0,
+          energy_kwh_m2yr: energyYears[year] ?? 0,
+        };
+      }
+    }
+    await writeFile(join(DATA, "pathways", `${iso2}.json`), JSON.stringify(countryData));
+  }
+
+  console.log(`  ✓ Pathways: ${allCountries.size} countries`);
+  return { carbon, energy };
+}
+
+async function convertEmissions() {
+  const data: Record<string, Record<number, number>> = {};
+
+  const wb = await downloadXlsx(URLS.emissions);
+  console.log("  Sheets:", wb.SheetNames.join(", "));
+
+  // Electricity grid emission factors (wide format)
+  const efSheet = parseWideSheet(wb, "Emission Factors");
+  console.log("  EF headers:", efSheet.headers.join(", "));
+
+  for (const row of efSheet.rows) {
+    // Headers: Region, Code, Country — Code is ISO2
+    const iso2 = String(row[1] ?? "").toUpperCase().trim();
+    if (!iso2 || iso2.length !== 2) continue;
+
+    const countryEF: Record<number, number> = {};
+    for (let y = 0; y < efSheet.years.length; y++) {
+      const year = efSheet.years[y];
+      const val = Number(row[efSheet.headers.length + y]);
+      if (!isNaN(val) && val !== null) {
+        countryEF[year] = val;
+      }
+    }
+    if (Object.keys(countryEF).length > 0) {
+      data[iso2] = countryEF;
+    }
+  }
+
+  await mkdir(join(DATA, "emissions"), { recursive: true });
+  for (const [iso2, content] of Object.entries(data)) {
+    await writeFile(join(DATA, "emissions", `${iso2}.json`), JSON.stringify(content));
+  }
+
+  console.log(`  ✓ Emissions: ${Object.keys(data).length} countries`);
+  return data;
+}
+
+async function convertPostal() {
+  const us: Record<string, Record<string, { climate_zone: string; region: string }>> = {};
+  const au: Record<string, { climate_zone: string; region: string }> = {};
+  const ca: Record<string, { climate_zone: string; region: string }> = {};
+
+  const wb = await downloadXlsx(URLS.postal);
+  console.log("  Sheets:", wb.SheetNames.join(", "));
+
+  // US: columns: Zip, State, ASHRAE Climate Zone, ASHRAE Moisture Regime, GEA Region, CBECS Climate Zone
+  {
+    const ws = wb.Sheets["US_Zip_GEA_ClimateZone"];
+    const dataRows = XLSX.utils.sheet_to_json(ws, { defval: null }) as Record<string, unknown>[];
+    console.log(`  US keys:`, Object.keys(dataRows[0] ?? {}).join(", "));
+    for (const row of dataRows) {
+      const zip = String(row["Zip"] ?? "").trim().padStart(5, "0");
+      const state = String(row["State"] ?? "").trim();
+      const zone = String(row["ASHRAE Climate Zone"] ?? "").trim();
+      if (!zip || !zone) continue;
+      const bucket = zip[0] ?? "0";
+      ((us[bucket] ??= {})[zip]) = { climate_zone: zone, region: state };
+    }
+  }
+
+  // Australia: columns: postcode, ncc_climate_zone, zone_description, CRREM Pathway
+  {
+    const ws = wb.Sheets["AUS_Postcode_ClimateZone"];
+    const dataRows = XLSX.utils.sheet_to_json(ws, { defval: null }) as Record<string, unknown>[];
+    for (const row of dataRows) {
+      const postal = String(row["postcode"] ?? "").trim();
+      const zone = String(row["ncc_climate_zone"] ?? "").trim();
+      const region = String(row["zone_description"] ?? "").trim();
+      if (!postal || !zone) continue;
+      au[postal] = { climate_zone: zone, region };
+    }
+  }
+
+  // Canada: columns: FSA Prefix, Province / Territory, Region, CRREM Pathway
+  {
+    const ws = wb.Sheets["CAN_FSA_Province"];
+    const dataRows = XLSX.utils.sheet_to_json(ws, { defval: null }) as Record<string, unknown>[];
+    for (const row of dataRows) {
+      const fsa = String(row["FSA Prefix"] ?? "").trim();
+      const province = String(row["Province / Territory"] ?? "").trim();
+      const region = String(row["Region"] ?? "").trim();
+      if (!fsa) continue;
+      ca[fsa] = { climate_zone: region, region: province };
+    }
+  }
+
+  await mkdir(join(DATA, "postal", "US"), { recursive: true });
+  for (const [bucket, content] of Object.entries(us)) {
+    await writeFile(join(DATA, "postal", "US", `${bucket}.json`), JSON.stringify(content));
+  }
+  await writeFile(join(DATA, "postal", "AU.json"), JSON.stringify(au));
+  await writeFile(join(DATA, "postal", "CA.json"), JSON.stringify(ca));
+
+  const usTotal = Object.values(us).reduce((s, v) => s + Object.keys(v).length, 0);
+  const total = usTotal + Object.keys(au).length + Object.keys(ca).length;
+  console.log(`  ✓ Postal: ${total} entries (US: ${usTotal}, AU: ${Object.keys(au).length}, CA: ${Object.keys(ca).length})`);
+}
+
+console.log("\n📥 Converting pathways...");
+await convertPathways();
+console.log("\n📥 Converting emissions...");
+await convertEmissions();
+console.log("\n📥 Converting postal...");
+await convertPostal();
+console.log("\n✅ Done — JSON files written to data/");
