@@ -1,0 +1,14 @@
+{
+  "name": "crrem-data",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "convert": "tsx scripts/convert-crrem.ts"
+  },
+  "devDependencies": {
+    "tsx": "^4",
+    "xlsx": "^0.18",
+    "@types/node": "^24"
+  }
+}
