@@ -9,6 +9,7 @@
 import { writeFile, mkdir } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
 import * as XLSX from "xlsx";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -22,11 +23,31 @@ const URLS = {
   postal: process.env.CRREM_POSTAL_URL ?? `${BASE}/postal-code-lookup-v2.05.xlsx`,
 };
 
+// CRREM-M1: Known-good SHA-256 hashes for each XLSX file (crrem.org v2.05 CDN).
+// If a hash is null the download is allowed but a warning is printed.
+// Run `npm run convert` once against known-good files to populate these values.
+const KNOWN_HASHES: Record<string, string | null> = {
+  [URLS.pathways]: null,
+  [URLS.emissions]: null,
+  [URLS.postal]: null,
+};
+
 async function downloadXlsx(url: string): Promise<XLSX.WorkBook> {
   console.log(`  Downloading ${url.slice(0, 80)}...`);
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${url}`);
-  return XLSX.read(await res.arrayBuffer(), { type: "buffer" });
+  const buf = await res.arrayBuffer();
+
+  // CRREM-M1: Verify SHA-256 checksum against known-good value.
+  const actual = createHash("sha256").update(Buffer.from(buf)).digest("hex");
+  const expected = KNOWN_HASHES[url];
+  if (expected === null) {
+    console.warn(`  WARNING: no known-good hash for ${url.slice(0, 80)} — skipping integrity check`);
+  } else if (actual !== expected) {
+    throw new Error(`SHA-256 mismatch for ${url}\n  expected: ${expected}\n  actual:   ${actual}`);
+  }
+
+  return XLSX.read(buf, { type: "buffer" });
 }
 
 /**
