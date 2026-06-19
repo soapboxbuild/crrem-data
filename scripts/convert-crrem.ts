@@ -9,6 +9,7 @@
 import { writeFile, mkdir } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
 import * as XLSX from "xlsx";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -22,11 +23,30 @@ const URLS = {
   postal: process.env.CRREM_POSTAL_URL ?? `${BASE}/postal-code-lookup-v2.05.xlsx`,
 };
 
-async function downloadXlsx(url: string): Promise<XLSX.WorkBook> {
+// Expected SHA-256 hashes for XLSX files (verify after download to detect tampering)
+// Update these when upgrading CRREM data versions.
+const EXPECTED_SHA256: Record<string, string | undefined> = {
+  pathways: process.env.CRREM_PATHWAYS_SHA256,
+  emissions: process.env.CRREM_EMISSIONS_SHA256,
+  postal: process.env.CRREM_POSTAL_SHA256,
+}
+
+async function verifyHash(name: string, buffer: ArrayBuffer): Promise<void> {
+  const expected = EXPECTED_SHA256[name]
+  if (!expected) return  // Skip verification if no hash configured
+  const actual = createHash("sha256").update(Buffer.from(buffer)).digest("hex")
+  if (actual !== expected.toLowerCase()) {
+    throw new Error(`SHA-256 mismatch for ${name}: expected ${expected}, got ${actual}`)
+  }
+}
+
+async function downloadXlsx(url: string, name: string): Promise<XLSX.WorkBook> {
   console.log(`  Downloading ${url.slice(0, 80)}...`);
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${url}`);
-  return XLSX.read(await res.arrayBuffer(), { type: "buffer" });
+  const buffer = await res.arrayBuffer();
+  await verifyHash(name, buffer);
+  return XLSX.read(buffer, { type: "buffer" });
 }
 
 /**
@@ -93,7 +113,7 @@ async function convertPathways() {
   const carbon: Record<string, Record<string, Record<number, number>>> = {};
   const energy: Record<string, Record<string, Record<number, number>>> = {};
 
-  const wb = await downloadXlsx(URLS.pathways);
+  const wb = await downloadXlsx(URLS.pathways, "pathways");
   console.log("  Sheets:", wb.SheetNames.join(", "));
 
   // Parse CO2 and EUI pathways (sqm versions)
@@ -161,7 +181,7 @@ async function convertPathways() {
 async function convertEmissions() {
   const data: Record<string, Record<number, number>> = {};
 
-  const wb = await downloadXlsx(URLS.emissions);
+  const wb = await downloadXlsx(URLS.emissions, "emissions");
   console.log("  Sheets:", wb.SheetNames.join(", "));
 
   // Electricity grid emission factors (wide format)
@@ -200,7 +220,7 @@ async function convertPostal() {
   const au: Record<string, { climate_zone: string; region: string }> = {};
   const ca: Record<string, { climate_zone: string; region: string }> = {};
 
-  const wb = await downloadXlsx(URLS.postal);
+  const wb = await downloadXlsx(URLS.postal, "postal");
   console.log("  Sheets:", wb.SheetNames.join(", "));
 
   // US: columns: Zip, State, ASHRAE Climate Zone, ASHRAE Moisture Regime, GEA Region, CBECS Climate Zone
