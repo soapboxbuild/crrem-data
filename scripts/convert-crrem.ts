@@ -17,10 +17,21 @@ const DATA = join(ROOT, "data");
 
 const BASE = "https://crrem.org/wp-content/uploads/crrem-library";
 
+function validateCrremUrl(url: string): string {
+  const parsed = new URL(url);
+  if (parsed.protocol !== "https:") throw new Error(`CRREM URL must use HTTPS: ${url}`);
+  if (!parsed.hostname.endsWith("crrem.org")) throw new Error(`CRREM URL must be on crrem.org: ${url}`);
+  return url;
+}
+
+function sanitizeString(s: string): string {
+  return s.replace(/[<>"'&]/g, "");
+}
+
 const URLS = {
-  pathways: process.env.CRREM_PATHWAYS_URL ?? `${BASE}/pathways-v2.05.xlsx`,
-  emissions: process.env.CRREM_EMISSIONS_URL ?? `${BASE}/emission-factors-v2.05.xlsx`,
-  postal: process.env.CRREM_POSTAL_URL ?? `${BASE}/postal-code-lookup-v2.05.xlsx`,
+  pathways: validateCrremUrl(process.env.CRREM_PATHWAYS_URL ?? `${BASE}/pathways-v2.05.xlsx`),
+  emissions: validateCrremUrl(process.env.CRREM_EMISSIONS_URL ?? `${BASE}/emission-factors-v2.05.xlsx`),
+  postal: validateCrremUrl(process.env.CRREM_POSTAL_URL ?? `${BASE}/postal-code-lookup-v2.05.xlsx`),
 };
 
 // Expected SHA-256 hashes for XLSX files (verify after download to detect tampering)
@@ -230,8 +241,8 @@ async function convertPostal() {
     console.log(`  US keys:`, Object.keys(dataRows[0] ?? {}).join(", "));
     for (const row of dataRows) {
       const zip = String(row["Zip"] ?? "").trim().padStart(5, "0");
-      const state = String(row["State"] ?? "").trim();
-      const zone = String(row["ASHRAE Climate Zone"] ?? "").trim();
+      const state = sanitizeString(String(row["State"] ?? "").trim());
+      const zone = sanitizeString(String(row["ASHRAE Climate Zone"] ?? "").trim());
       if (!zip || !zone) continue;
       const bucket = zip[0] ?? "0";
       ((us[bucket] ??= {})[zip]) = { climate_zone: zone, region: state };
@@ -244,8 +255,8 @@ async function convertPostal() {
     const dataRows = XLSX.utils.sheet_to_json(ws, { defval: null }) as Record<string, unknown>[];
     for (const row of dataRows) {
       const postal = String(row["postcode"] ?? "").trim();
-      const zone = String(row["ncc_climate_zone"] ?? "").trim();
-      const region = String(row["zone_description"] ?? "").trim();
+      const zone = sanitizeString(String(row["ncc_climate_zone"] ?? "").trim());
+      const region = sanitizeString(String(row["zone_description"] ?? "").trim());
       if (!postal || !zone) continue;
       au[postal] = { climate_zone: zone, region };
     }
@@ -257,8 +268,8 @@ async function convertPostal() {
     const dataRows = XLSX.utils.sheet_to_json(ws, { defval: null }) as Record<string, unknown>[];
     for (const row of dataRows) {
       const fsa = String(row["FSA Prefix"] ?? "").trim();
-      const province = String(row["Province / Territory"] ?? "").trim();
-      const region = String(row["Region"] ?? "").trim();
+      const province = sanitizeString(String(row["Province / Territory"] ?? "").trim());
+      const region = sanitizeString(String(row["Region"] ?? "").trim());
       if (!fsa) continue;
       ca[fsa] = { climate_zone: region, region: province };
     }
