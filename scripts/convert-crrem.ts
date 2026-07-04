@@ -51,7 +51,21 @@ async function verifyHash(name: string, buffer: ArrayBuffer): Promise<void> {
   }
 }
 
+// Local file overrides (skip download + hash verification for local files):
+// CRREM_PATHWAYS_FILE / CRREM_EMISSIONS_FILE / CRREM_POSTAL_FILE
+const LOCAL_FILES: Record<string, string | undefined> = {
+  pathways: process.env.CRREM_PATHWAYS_FILE,
+  emissions: process.env.CRREM_EMISSIONS_FILE,
+  postal: process.env.CRREM_POSTAL_FILE,
+};
+
 async function downloadXlsx(url: string, name: string): Promise<XLSX.WorkBook> {
+  const localPath = LOCAL_FILES[name];
+  if (localPath) {
+    console.log(`  Reading local file ${localPath}`);
+    const { readFile } = await import("node:fs/promises");
+    return XLSX.read(await readFile(localPath), { type: "buffer" });
+  }
   console.log(`  Downloading ${url.slice(0, 80)}...`);
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${url}`);
@@ -59,6 +73,11 @@ async function downloadXlsx(url: string, name: string): Promise<XLSX.WorkBook> {
   await verifyHash(name, buffer);
   return XLSX.read(buffer, { type: "buffer" });
 }
+
+// North America (CRREM North America project): Country column → ISO2 file name.
+// These rows carry a Region Code (eGRID subregion + climate zone for US;
+// province/territory for Canada) instead of an ISO2 code in column 2.
+const NA_COUNTRIES: Record<string, string> = { USA: "US", CANADA: "CA" };
 
 /**
  * Parse a wide-format sheet where:
@@ -123,6 +142,9 @@ function parseWideSheet(wb: XLSX.WorkBook, sheetName: string): { headers: string
 async function convertPathways() {
   const carbon: Record<string, Record<string, Record<number, number>>> = {};
   const energy: Record<string, Record<string, Record<number, number>>> = {};
+  // North America: country → propertyType → regionCode → year → value
+  const naCarbon: Record<string, Record<string, Record<string, Record<number, number>>>> = {};
+  const naEnergy: Record<string, Record<string, Record<string, Record<number, number>>>> = {};
 
   const wb = await downloadXlsx(URLS.pathways, "pathways");
   console.log("  Sheets:", wb.SheetNames.join(", "));
@@ -135,6 +157,17 @@ async function convertPathways() {
     // Headers: Region, Country, Region Code, Property Type, Abbreviation, Code, Unit, ...years
     const iso2 = String(row[2] ?? "").toUpperCase().trim(); // "Region Code" = ISO2
     const propType = String(row[3] ?? "").toLowerCase().replace(/\s+/g, "_").trim();
+    const naIso = NA_COUNTRIES[String(row[1] ?? "").toUpperCase().trim()];
+    if (naIso && propType) {
+      const regionCode = String(row[2] ?? "").trim();
+      if (!regionCode) continue;
+      for (let y = 0; y < co2Sheet.years.length; y++) {
+        const year = co2Sheet.years[y];
+        const val = Number(row[co2Sheet.headers.length + y]);
+        if (!isNaN(val)) ((((naCarbon[naIso] ??= {})[propType] ??= {})[regionCode] ??= {})[year]) = val;
+      }
+      continue;
+    }
     if (!iso2 || !propType || iso2.length !== 2) continue;
 
     for (let y = 0; y < co2Sheet.years.length; y++) {
@@ -152,6 +185,17 @@ async function convertPathways() {
   for (const row of euiSheet.rows) {
     const iso2 = String(row[2] ?? "").toUpperCase().trim();
     const propType = String(row[3] ?? "").toLowerCase().replace(/\s+/g, "_").trim();
+    const naIso = NA_COUNTRIES[String(row[1] ?? "").toUpperCase().trim()];
+    if (naIso && propType) {
+      const regionCode = String(row[2] ?? "").trim();
+      if (!regionCode) continue;
+      for (let y = 0; y < euiSheet.years.length; y++) {
+        const year = euiSheet.years[y];
+        const val = Number(row[euiSheet.headers.length + y]);
+        if (!isNaN(val)) ((((naEnergy[naIso] ??= {})[propType] ??= {})[regionCode] ??= {})[year]) = val;
+      }
+      continue;
+    }
     if (!iso2 || !propType || iso2.length !== 2) continue;
 
     for (let y = 0; y < euiSheet.years.length; y++) {
@@ -185,7 +229,46 @@ async function convertPathways() {
     await writeFile(join(DATA, "pathways", `${iso2}.json`), JSON.stringify(countryData));
   }
 
-  console.log(`  ✓ Pathways: ${allCountries.size} countries`);
+  // North America files: {propertyType: {regionCode: {year: {carbon, energy}}}}
+  const naCountries = new Set([...Object.keys(naCarbon), ...Object.keys(naEnergy)]);
+  for (const iso2 of naCountries) {
+    const countryData: Record<string, Record<string, Record<number, { carbon_kgco2_m2yr: number; energy_kwh_m2yr: number }>>> = {};
+    const regionSet = new Set<string>();
+    const types = new Set([...Object.keys(naCarbon[iso2] ?? {}), ...Object.keys(naEnergy[iso2] ?? {})]);
+    for (const type of types) {
+      const regions = new Set([
+        ...Object.keys(naCarbon[iso2]?.[type] ?? {}),
+        ...Object.keys(naEnergy[iso2]?.[type] ?? {}),
+      ]);
+      countryData[type] = {};
+      for (const region of regions) {
+        regionSet.add(region);
+        const carbonYears = naCarbon[iso2]?.[type]?.[region] ?? {};
+        const energyYears = naEnergy[iso2]?.[type]?.[region] ?? {};
+        const allYears = new Set([...Object.keys(carbonYears), ...Object.keys(energyYears)].map(Number));
+        countryData[type][region] = {};
+        for (const year of allYears) {
+          countryData[type][region][year] = {
+            carbon_kgco2_m2yr: carbonYears[year] ?? 0,
+            energy_kwh_m2yr: energyYears[year] ?? 0,
+          };
+        }
+      }
+    }
+    await writeFile(join(DATA, "pathways", `${iso2}.json`), JSON.stringify(countryData));
+    // Region metadata for discovery: sorted region codes + per-type availability
+    const regionsMeta = {
+      country: iso2,
+      regions: [...regionSet].sort(),
+      regionsByPropertyType: Object.fromEntries(
+        [...types].sort().map((t) => [t, Object.keys(countryData[t]).sort()])
+      ),
+    };
+    await writeFile(join(DATA, "pathways", `${iso2}-regions.json`), JSON.stringify(regionsMeta));
+    console.log(`  ✓ NA pathways ${iso2}: ${types.size} property types × ${regionSet.size} regions`);
+  }
+
+  console.log(`  ✓ Pathways: ${allCountries.size} countries (+${naCountries.size} NA)`);
   return { carbon, energy };
 }
 
@@ -287,10 +370,19 @@ async function convertPostal() {
   console.log(`  ✓ Postal: ${total} entries (US: ${usTotal}, AU: ${Object.keys(au).length}, CA: ${Object.keys(ca).length})`);
 }
 
-console.log("\n📥 Converting pathways...");
-await convertPathways();
-console.log("\n📥 Converting emissions...");
-await convertEmissions();
-console.log("\n📥 Converting postal...");
-await convertPostal();
+// CRREM_ONLY=pathways|emissions|postal limits conversion to one dataset
+// (useful to avoid churning unrelated files when only one source changed).
+const only = process.env.CRREM_ONLY;
+if (!only || only === "pathways") {
+  console.log("\n📥 Converting pathways...");
+  await convertPathways();
+}
+if (!only || only === "emissions") {
+  console.log("\n📥 Converting emissions...");
+  await convertEmissions();
+}
+if (!only || only === "postal") {
+  console.log("\n📥 Converting postal...");
+  await convertPostal();
+}
 console.log("\n✅ Done — JSON files written to data/");
