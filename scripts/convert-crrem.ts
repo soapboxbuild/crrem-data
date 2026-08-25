@@ -74,10 +74,30 @@ async function downloadXlsx(url: string, name: string): Promise<XLSX.WorkBook> {
   return XLSX.read(buffer, { type: "buffer" });
 }
 
-// North America (CRREM North America project): Country column → ISO2 file name.
-// These rows carry a Region Code (eGRID subregion + climate zone for US;
-// province/territory for Canada) instead of an ISO2 code in column 2.
-const NA_COUNTRIES: Record<string, string> = { USA: "US", CANADA: "CA" };
+// Region-resolved countries: Country column → ISO2 file name.
+// These rows carry a sub-national Region Code (eGRID subregion + climate
+// zone for US; province/territory for Canada; NCC climate zone for
+// Australia) instead of a plain ISO2 code in the "Region Code" column.
+// Originally NA-only (CRREM North America project: US/Canada); Australia's
+// NCC Zone 1-7 rows use the exact same wide-sheet layout (national row keyed
+// "AUS", regional rows keyed "NCC Zone N"), so it slots into the same branch
+// rather than needing its own parsing path (P2-38).
+const REGIONAL_COUNTRIES: Record<string, string> = { USA: "US", CANADA: "CA", AUSTRALIA: "AU" };
+
+// Emission-factors sheet: some APAC countries' "Code" column carries the
+// full country name instead of an ISO2 code (e.g. "Australia", "Hong Kong",
+// "Japan"), so they fail the iso2.length === 2 check the general branch
+// uses. Australia's national row (Region="APAC", Code="Australia") is a
+// real, single flat value directly comparable to any EU country's file, so
+// it is mapped here explicitly. This is intentionally national-only: the
+// same sheet also carries real NEM-subregion rows (Region="Australia
+// (Subregions)"), but EmissionData in crrem-mcp is a flat
+// Record<year, number> with no regional axis, so subregion figures aren't
+// converted here (out of scope — would need a consumer-side schema change,
+// not this task's converter change). Other APAC countries with the same
+// full-name-as-code quirk (Hong Kong, Japan, etc.) are deliberately left
+// unconverted — P2-38 is Australia-only.
+const EMISSIONS_NAME_TO_ISO2: Record<string, string> = { AUSTRALIA: "AU" };
 
 /**
  * Parse a wide-format sheet where:
@@ -142,9 +162,9 @@ function parseWideSheet(wb: XLSX.WorkBook, sheetName: string): { headers: string
 async function convertPathways() {
   const carbon: Record<string, Record<string, Record<number, number>>> = {};
   const energy: Record<string, Record<string, Record<number, number>>> = {};
-  // North America: country → propertyType → regionCode → year → value
-  const naCarbon: Record<string, Record<string, Record<string, Record<number, number>>>> = {};
-  const naEnergy: Record<string, Record<string, Record<string, Record<number, number>>>> = {};
+  // Region-resolved countries (US/CA/AU): country → propertyType → regionCode → year → value
+  const regionalCarbon: Record<string, Record<string, Record<string, Record<number, number>>>> = {};
+  const regionalEnergy: Record<string, Record<string, Record<string, Record<number, number>>>> = {};
 
   const wb = await downloadXlsx(URLS.pathways, "pathways");
   console.log("  Sheets:", wb.SheetNames.join(", "));
@@ -157,14 +177,14 @@ async function convertPathways() {
     // Headers: Region, Country, Region Code, Property Type, Abbreviation, Code, Unit, ...years
     const iso2 = String(row[2] ?? "").toUpperCase().trim(); // "Region Code" = ISO2
     const propType = String(row[3] ?? "").toLowerCase().replace(/\s+/g, "_").trim();
-    const naIso = NA_COUNTRIES[String(row[1] ?? "").toUpperCase().trim()];
-    if (naIso && propType) {
+    const regionalIso = REGIONAL_COUNTRIES[String(row[1] ?? "").toUpperCase().trim()];
+    if (regionalIso && propType) {
       const regionCode = String(row[2] ?? "").trim();
       if (!regionCode) continue;
       for (let y = 0; y < co2Sheet.years.length; y++) {
         const year = co2Sheet.years[y];
         const val = Number(row[co2Sheet.headers.length + y]);
-        if (!isNaN(val)) ((((naCarbon[naIso] ??= {})[propType] ??= {})[regionCode] ??= {})[year]) = val;
+        if (!isNaN(val)) ((((regionalCarbon[regionalIso] ??= {})[propType] ??= {})[regionCode] ??= {})[year]) = val;
       }
       continue;
     }
@@ -185,14 +205,14 @@ async function convertPathways() {
   for (const row of euiSheet.rows) {
     const iso2 = String(row[2] ?? "").toUpperCase().trim();
     const propType = String(row[3] ?? "").toLowerCase().replace(/\s+/g, "_").trim();
-    const naIso = NA_COUNTRIES[String(row[1] ?? "").toUpperCase().trim()];
-    if (naIso && propType) {
+    const regionalIso = REGIONAL_COUNTRIES[String(row[1] ?? "").toUpperCase().trim()];
+    if (regionalIso && propType) {
       const regionCode = String(row[2] ?? "").trim();
       if (!regionCode) continue;
       for (let y = 0; y < euiSheet.years.length; y++) {
         const year = euiSheet.years[y];
         const val = Number(row[euiSheet.headers.length + y]);
-        if (!isNaN(val)) ((((naEnergy[naIso] ??= {})[propType] ??= {})[regionCode] ??= {})[year]) = val;
+        if (!isNaN(val)) ((((regionalEnergy[regionalIso] ??= {})[propType] ??= {})[regionCode] ??= {})[year]) = val;
       }
       continue;
     }
@@ -229,22 +249,22 @@ async function convertPathways() {
     await writeFile(join(DATA, "pathways", `${iso2}.json`), JSON.stringify(countryData));
   }
 
-  // North America files: {propertyType: {regionCode: {year: {carbon, energy}}}}
-  const naCountries = new Set([...Object.keys(naCarbon), ...Object.keys(naEnergy)]);
-  for (const iso2 of naCountries) {
+  // Region-resolved country files: {propertyType: {regionCode: {year: {carbon, energy}}}}
+  const regionalCountries = new Set([...Object.keys(regionalCarbon), ...Object.keys(regionalEnergy)]);
+  for (const iso2 of regionalCountries) {
     const countryData: Record<string, Record<string, Record<number, { carbon_kgco2_m2yr: number; energy_kwh_m2yr: number }>>> = {};
     const regionSet = new Set<string>();
-    const types = new Set([...Object.keys(naCarbon[iso2] ?? {}), ...Object.keys(naEnergy[iso2] ?? {})]);
+    const types = new Set([...Object.keys(regionalCarbon[iso2] ?? {}), ...Object.keys(regionalEnergy[iso2] ?? {})]);
     for (const type of types) {
       const regions = new Set([
-        ...Object.keys(naCarbon[iso2]?.[type] ?? {}),
-        ...Object.keys(naEnergy[iso2]?.[type] ?? {}),
+        ...Object.keys(regionalCarbon[iso2]?.[type] ?? {}),
+        ...Object.keys(regionalEnergy[iso2]?.[type] ?? {}),
       ]);
       countryData[type] = {};
       for (const region of regions) {
         regionSet.add(region);
-        const carbonYears = naCarbon[iso2]?.[type]?.[region] ?? {};
-        const energyYears = naEnergy[iso2]?.[type]?.[region] ?? {};
+        const carbonYears = regionalCarbon[iso2]?.[type]?.[region] ?? {};
+        const energyYears = regionalEnergy[iso2]?.[type]?.[region] ?? {};
         const allYears = new Set([...Object.keys(carbonYears), ...Object.keys(energyYears)].map(Number));
         countryData[type][region] = {};
         for (const year of allYears) {
@@ -265,10 +285,10 @@ async function convertPathways() {
       ),
     };
     await writeFile(join(DATA, "pathways", `${iso2}-regions.json`), JSON.stringify(regionsMeta));
-    console.log(`  ✓ NA pathways ${iso2}: ${types.size} property types × ${regionSet.size} regions`);
+    console.log(`  ✓ Regional pathways ${iso2}: ${types.size} property types × ${regionSet.size} regions`);
   }
 
-  console.log(`  ✓ Pathways: ${allCountries.size} countries (+${naCountries.size} NA)`);
+  console.log(`  ✓ Pathways: ${allCountries.size} countries (+${regionalCountries.size} region-resolved)`);
   return { carbon, energy };
 }
 
@@ -283,9 +303,16 @@ async function convertEmissions() {
   console.log("  EF headers:", efSheet.headers.join(", "));
 
   for (const row of efSheet.rows) {
-    // Headers: Region, Code, Country — Code is ISO2
-    const iso2 = String(row[1] ?? "").toUpperCase().trim();
-    if (!iso2 || iso2.length !== 2) continue;
+    // Headers: Region, Code, Country — Code is ISO2 for most countries.
+    // Some APAC countries carry the full country name in Code instead
+    // (e.g. "Australia", "Hong Kong", "Japan") — map only the ones this
+    // task covers via EMISSIONS_NAME_TO_ISO2 (Australia's national row);
+    // real NEM-subregion rows for Australia are skipped (see comment on
+    // EMISSIONS_NAME_TO_ISO2 above) since they have no flat-value home in
+    // this output shape.
+    const rawCode = String(row[1] ?? "").toUpperCase().trim();
+    const iso2 = rawCode.length === 2 ? rawCode : EMISSIONS_NAME_TO_ISO2[rawCode];
+    if (!iso2) continue;
 
     const countryEF: Record<number, number> = {};
     for (let y = 0; y < efSheet.years.length; y++) {
